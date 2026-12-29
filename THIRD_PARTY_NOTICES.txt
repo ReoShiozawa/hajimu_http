@@ -1,0 +1,5 @@
+hajimu_http dynamically links the system libcurl (curl license).
+Project: https://curl.se/
+License and copyright notice: https://curl.se/docs/copyright.html
+No copy of libcurl or its source code is distributed in this package.
+The supplied Hajimu SDK and package code are covered by LICENSE.
