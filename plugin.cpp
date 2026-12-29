@@ -1,3 +1,6 @@
+#if defined(_WIN32) && !defined(WIN32_LEAN_AND_MEAN)
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include "common.hpp"
 #include "output.hpp"
 #include <curl/curl.h>
@@ -5,6 +8,7 @@
 #include <chrono>
 #include <charconv>
 #include <sys/stat.h>
+#include <cstdio>
 
 using Fields=vector<pair<string,string>>;
 static string lower(string s){
@@ -50,6 +54,42 @@ static string payload(const Value& v){
     for(int i=0;i<len(v);++i) out+=char(integer(at(v,i),0,255));
     return out;
 }
+// Keep file I/O in this module: the libcurl DLL need not use our CRT or code page.
+struct UploadFile {
+    unique_ptr<FILE,decltype(&fclose)> fp{nullptr,fclose};
+    curl_off_t size=0;
+    explicit UploadFile(const string& name){
+        auto path=fs::u8path(name);
+        error_code ec;
+        check(fs::is_regular_file(path,ec),"通常ファイルが必要です");
+#ifdef _WIN32
+        fp.reset(_wfopen(path.c_str(),L"rb"));
+        struct _stat64 info{};
+        check(fp&&_fstat64(_fileno(fp.get()),&info)==0&&
+              (info.st_mode&_S_IFMT)==_S_IFREG&&info.st_size>=0,"送信ファイルの確認失敗");
+#else
+        fp.reset(fopen(path.c_str(),"rb"));
+        struct stat info{};
+        check(fp&&fstat(fileno(fp.get()),&info)==0&&S_ISREG(info.st_mode)&&info.st_size>=0,
+              "送信ファイルの確認失敗");
+#endif
+        size=curl_off_t(info.st_size);
+    }
+    static size_t read(char* buffer,size_t width,size_t count,void* data) noexcept {
+        auto f=static_cast<FILE*>(data);
+        auto n=fread(buffer,1,width*count,f);
+        return ferror(f)?CURL_READFUNC_ABORT:n;
+    }
+    static int seek(void* data,curl_off_t offset,int origin) noexcept {
+        auto f=static_cast<FILE*>(data);
+#ifdef _WIN32
+        int rc=_fseeki64(f,offset,origin);
+#else
+        int rc=fseeko(f,offset,origin);
+#endif
+        return rc==0?CURL_SEEKFUNC_OK:CURL_SEEKFUNC_FAIL;
+    }
+};
 struct Session {
     CURL* easy=curl_easy_init();
     CURLM* multi=curl_multi_init();
@@ -58,7 +98,7 @@ struct Session {
     string auth,user,secret,key,method,url,data,body,reason,effective;
     unique_ptr<Output> file;
     unique_ptr<curl_mime,decltype(&curl_mime_free)> mime{nullptr,curl_mime_free};
-    unique_ptr<FILE,decltype(&fclose)> input{nullptr,fclose};
+    vector<UploadFile> inputs;
     long timeout=30000,connect=5000,status=0;
     int retries=0,delay=200,attempts=0;
     size_t limit=16*1024*1024,total=0,headerBytes=0;
@@ -172,8 +212,10 @@ struct Session {
                 ok(curl_mime_name(part,clean(at(row,0)).c_str()));
                 if(len(row)==3){
                     auto path=clean(at(row,1));
-                    check(fs::is_regular_file(path),"通常ファイルが必要です");
-                    ok(curl_mime_filedata(part,path.c_str()));
+                    auto& src=inputs.emplace_back(path);
+                    ok(curl_mime_data_cb(part,src.size,UploadFile::read,UploadFile::seek,nullptr,src.fp.get()));
+                    auto name=fs::u8path(path).filename().u8string();
+                    ok(curl_mime_filename(part,name.c_str()));
                     ok(curl_mime_type(part,clean(at(row,2)).c_str()));
                 }else{
                     auto value=payload(at(row,1));
@@ -182,15 +224,13 @@ struct Session {
             }
             set(CURLOPT_MIMEPOST,mime.get());
         }else if(!upload.empty()){
-            check(fs::is_regular_file(upload),"通常ファイルが必要です");
-            input.reset(fopen(upload.c_str(),"rb"));
-            check(bool(input),"ファイル読込失敗");
-            struct stat info{};
-            check(fstat(fileno(input.get()),&info)==0&&S_ISREG(info.st_mode)&&info.st_size>=0,
-                  "送信ファイルの確認失敗");
+            auto& src=inputs.emplace_back(upload);
             set(CURLOPT_UPLOAD,1L);
-            set(CURLOPT_READDATA,input.get());
-            set(CURLOPT_INFILESIZE_LARGE,curl_off_t(info.st_size));
+            set(CURLOPT_READFUNCTION,UploadFile::read);
+            set(CURLOPT_READDATA,src.fp.get());
+            set(CURLOPT_SEEKFUNCTION,UploadFile::seek);
+            set(CURLOPT_SEEKDATA,src.fp.get());
+            set(CURLOPT_INFILESIZE_LARGE,src.size);
         }else if(method=="HEAD") set(CURLOPT_NOBODY,1L);
         else if(method!="GET"){
             if(!data.empty()||method=="POST"||method=="PATCH"||method=="PUT"){
@@ -201,7 +241,7 @@ struct Session {
         }
     }
     void finish(CURLcode code){
-        input.reset();
+        inputs.clear();
         if(code!=CURLE_OK) throw runtime_error(!reason.empty()?reason:error[0]?error:curl_easy_strerror(code));
         ok(curl_easy_getinfo(easy,CURLINFO_RESPONSE_CODE,&status));
         char* p=nullptr;
@@ -356,7 +396,7 @@ template<Value(*fn)(int,Args)> static Value fresh(int n,Args a){
     try{return fn(n,a);}
     catch(...){
         s.ready=false;
-        s.input.reset();
+        s.inputs.clear();
         s.body.clear();
         throw;
     }

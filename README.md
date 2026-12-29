@@ -2,7 +2,7 @@
 
 ## 公式パッケージの導入
 
-v0.1.0 は macOS arm64 向けです。はじむ v1.6.0 で検証しています。
+v0.1.1 の対象は macOS arm64、Linux x64（Ubuntu 24.04）、Windows x64（MSYS2 UCRT64）です。はじむ v1.6.0 を使用します。
 新しいプロジェクトでは最初に `nihongo pkg init` を実行します。
 
 ```sh
@@ -12,8 +12,20 @@ nihongo pkg add hajimu_http
 はじむからは `取り込む "hajimu_http" として P` で使用できます。
 以下のビルド手順はソースから開発する場合のものです。
 
-はじむ v1.6.0 用の同期HTTPクライアント。macOS の libcurl (7.85以降のAPI) と
-C++17 を使用。実行時に Python や curl コマンドは不要です。
+## ソースビルドの依存関係
+
+C++17、make、libcurl 7.85以降を使用します。実行時に Python や curl コマンドは不要です。
+
+- macOS: Xcode Command Line Tools のコンパイラとSDKの libcurl。
+- Ubuntu 24.04 x64: `g++ make pkg-config libcurl4-openssl-dev`。実行時は `libcurl4t64`、試験は `python3`。
+- Windows x64: MSYS2 UCRT64 シェルで `make`、`mingw-w64-ucrt-x86_64-gcc`、
+  `mingw-w64-ucrt-x86_64-pkgconf`、`mingw-w64-ucrt-x86_64-curl`。
+  試験には `mingw-w64-ucrt-x86_64-python` を使います。
+
+Linux と UCRT64 は `pkg-config libcurl` を使用します。Windows では
+libcurl とその依存DLLを読み込めるように、UCRT64 の bin を PATH に含めます。
+試験例: `make test PYTHON=python3 HAJIMU=C:/tools/hajimu.exe`。
+Python は UCRT64 のネイティブ版（`os.name == "nt"`）を使用します。
 
 ```sh
 make
@@ -75,7 +87,10 @@ H["閉じる"](s)
 | ヘッダ一覧 / headers | (s) → [[名前,値],...] 重複を保持 |
 
 保存時は保存先と同じディレクトリに一時ファイルを作ります。
-新規ダウンロードはハードリンクに対応するファイルシステムが必要です。
+新規ダウンロードはmacOS・Linuxではハードリンク、Windowsでは上書きなしの移動を使います。
+ファイルパスはUTF-8で渡します。Windowsでは `C:/data/測定 資料/試料.bin` のように
+スラッシュで記述できます。PUTとmultipartはバイナリで読み、添付のファイル名には
+ディレクトリを含めません。multipartは全添付を同時に開くため、OSのファイル数制限にも従います。
 上書き拒否は転送完了後に判定します。4xx・5xxでは保存せずステータスを返します。
 例: `H["download_new"](s,url,"report.csv")`、`H["header_values"](s,"Link")`。
 

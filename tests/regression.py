@@ -10,16 +10,23 @@ import tempfile
 
 binary = Path(sys.argv[1]).resolve()
 root = Path(__file__).resolve().parents[1]
-plugin = root / "hajimu_http.hjp"
+plugin = (root / "hajimu_http.hjp").as_posix()
 
 
 def run(code, expected):
-    with tempfile.TemporaryDirectory(dir=root) as tmp:
+    with tempfile.TemporaryDirectory(dir=root, prefix="http test ") as tmp:
         script = Path(tmp) / "run.jp"
+        if "UPLOAD_PATH" in code:
+            folder = Path(tmp) / "測定 資料"
+            folder.mkdir()
+            upload_path = folder / "試料 01.bin"
+            code = code.replace("UPLOAD_PATH", upload_path.as_posix())
         script.write_text(f'取り込む "{plugin}" として P\n' + code, encoding="utf-8")
-        r = subprocess.run([binary, script], cwd=tmp, capture_output=True,
+        r = subprocess.run([binary.as_posix(), script.as_posix()], cwd=tmp, capture_output=True,
                            encoding="utf-8", timeout=30, env={**os.environ, "no_proxy": "*", "NO_PROXY": "*"})
-        assert not list(Path(tmp).glob(".hjp-*"))
+        assert not list(Path(tmp).rglob(".hjp-*"))
+        if "試料 01.bin" in code:
+            assert upload_path.read_bytes() == blob, r
         if "target.bin" in code:
             assert (Path(tmp) / "target.bin").read_bytes() == blob, r
         if "fresh.bin" in code:
@@ -100,6 +107,11 @@ class Handler(BaseHTTPRequestHandler):
                      and b'filename="target.bin"' in data and blob in data
                      and b'name="title"' in data and b"example" in data)
             data = b"multipart-ok" if valid else b"invalid"
+        elif self.path == "/unicode":
+            filename = 'filename="試料 01.bin"'.encode("utf-8")
+            valid = (data.count(filename) == 2 and data.count(blob) == 2
+                     and "測定 資料".encode("utf-8") not in data)
+            data = b"unicode-ok" if valid else b"invalid"
         self.send_response(503 if self.path == "/retry" else 201)
         self.end_headers()
         self.wfile.write(b"uploaded" if data == blob else data)
@@ -265,5 +277,18 @@ P["stream_open"](s,u+"/tiny")
 表示(P["stream_read"](s,5))
 表示(P["get"](s,u))
 ''', ["[0]","null","[1, 2, 3, 4]","[]","200"])
+    run(prefix + '''
+変数 path = "UPLOAD_PATH"
+表示(P["新規ダウンロード"](s,u+"/blob",path))
+表示(P["upload"](s,u,path))
+表示(P["本文"](s))
+表示(P["multipart"](s,u+"/unicode",[["a",path,"application/octet-stream"],["b",path,"application/octet-stream"]]))
+表示(P["body"](s))
+表示(P["複合送信"](s,u,[["a",path,"application/octet-stream"],["b","missing.bin","text/plain"]]))
+表示(P["ダウンロード"](s,u+"/blob",path))
+表示(P["アップロード"](s,u,"測定 資料/試料 01.bin"))
+表示(P["body"](s))
+表示(P["close"](s))
+''', ["200","201","uploaded","201","unicode-ok","null","200","201","uploaded","真"])
     server.shutdown()
 print("PASS loopback HTTP, auth, cookies, retries, streams and atomic file transfer")
