@@ -25,9 +25,12 @@ static string clean(const Value& v){
         if((c<32&&c!='\t')||c==127) throw runtime_error("制御文字は使えません");
     return x;
 }
+static bool isToken(const string& x){
+    return !x.empty()&&x.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+-.^_|~\x60")==string::npos;
+}
 static string token(const Value& v){
     auto x=str(v);
-    check(!x.empty() && x.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+-.^_|~\x60")==string::npos,"不正な名前です");
+    check(isToken(x),"不正な名前です");
     return x;
 }
 static void ok(CURLcode c){if(c!=CURLE_OK) throw runtime_error(curl_easy_strerror(c));}
@@ -90,6 +93,78 @@ struct UploadFile {
         return rc==0?CURL_SEEKFUNC_OK:CURL_SEEKFUNC_FAIL;
     }
 };
+static string singleHeader(const Fields& fields,const string& name){
+    string result;
+    for(auto& h:fields) if(lower(h.first)==name){
+        check(result.empty()&&!h.second.empty(),"応答ヘッダが空または重複しています");
+        result=h.second;
+    }
+    return result;
+}
+struct ContentRange {
+    uint64_t first=0,last=0,size=0;
+    bool unsatisfied=false;
+    explicit ContentRange(const string& value){
+        check(lower(value.substr(0,6))=="bytes ","Content-Rangeが必要です");
+        auto p=value.data()+6,end=value.data()+value.size();
+        auto number=[&](uint64_t& x){
+            auto result=from_chars(p,end,x);
+            check(result.ec==errc()&&x<=9007199254740991ULL,"範囲の数値が不正です");
+            p=result.ptr;
+        };
+        unsatisfied=p!=end&&*p=='*';
+        if(unsatisfied) ++p;
+        else{
+            number(first);
+            check(p!=end&&*p++=='-',"範囲の区切りが不正です");
+            number(last);
+        }
+        check(p!=end&&*p++=='/',"総バイト数が必要です");
+        number(size);
+        check(p==end&&(unsatisfied||(first<=last&&last<size)),"Content-Rangeが不正です");
+    }
+};
+struct ByteRange {
+    size_t start=0,count=0;
+    string etag,path;
+    bool resume()const{return !etag.empty();}
+    void copyPrefix(Output& dest)const{
+        // 既存ファイルは開いたまま置換せず、一時ファイルへ順に複写する。
+        UploadFile src(path);
+        check(src.size==curl_off_t(start),"再開元のサイズが変更されました");
+        char buffer[65536];
+        for(size_t left=start;left;){
+            size_t n=fread(buffer,1,min(sizeof(buffer),left),src.fp.get());
+            check(n>0,"再開元の読取失敗");
+            dest.append(buffer,n);
+            left-=n;
+        }
+    }
+    void validate(long status,const Fields& fields,size_t total)const{
+        if(status!=206&&status!=200) return;
+        auto encoding=lower(singleHeader(fields,"content-encoding"));
+        check(encoding.empty()||encoding=="identity","圧縮された範囲応答です");
+        check(lower(singleHeader(fields,"content-type")).rfind("multipart/",0)!=0,
+              "複数範囲は使用できません");
+        auto value=singleHeader(fields,"content-range");
+        auto length=singleHeader(fields,"content-length");
+        auto transfer=lower(singleHeader(fields,"transfer-encoding"));
+        check((length.empty()||length==to_string(total))&&
+              (transfer.empty()||(transfer=="chunked"&&length.empty())),
+              "範囲応答の転送長が不正です");
+        if(status==200){
+            // If-Range 不一致時だけ、長さを確認できる全体応答で置換する。
+            check(resume()&&value.empty()&&!length.empty(),"完全な代替応答が必要です");
+            return;
+        }
+        ContentRange r(value);
+        check(!r.unsatisfied&&r.first==start&&r.last-r.first+1==total&&
+              total==min<uint64_t>(count,r.size-r.first),"要求と応答の範囲が一致しません");
+        auto receivedTag=singleHeader(fields,"etag");
+        if(resume()) check(r.last+1==r.size&&receivedTag==etag,
+                           "再開時のETagまたは終端が一致しません");
+    }
+};
 struct Session {
     CURL* easy=curl_easy_init();
     CURLM* multi=curl_multi_init();
@@ -99,10 +174,13 @@ struct Session {
     unique_ptr<Output> file;
     unique_ptr<curl_mime,decltype(&curl_mime_free)> mime{nullptr,curl_mime_free};
     vector<UploadFile> inputs;
+    ByteRange range;
     long timeout=30000,connect=5000,status=0;
+    long minSpeed=0,speedWindow=0;
     int retries=0,delay=200,attempts=0;
     size_t limit=16*1024*1024,total=0,headerBytes=0;
     bool follow=false,active=false,paused=false,ready=false,stream=false;
+    bool fileResponse=false;
     char error[CURL_ERROR_SIZE]{};
     ~Session(){
         stop();
@@ -152,14 +230,19 @@ struct Session {
                 return CURL_WRITEFUNC_PAUSE;
             }
             if(n>s.limit-s.total){s.reason="受信サイズ上限";return 0;}
+            if(s.range.count){
+                if(s.status==200&&!s.range.resume()){s.reason="範囲要求が無視されました";return 0;}
+                if(s.status==206&&n>s.range.count-s.total){s.reason="要求した範囲を超えました";return 0;}
+            }
             if(s.file){
+                if(n&&!s.total&&s.status==206&&s.range.resume()) s.range.copyPrefix(*s.file);
                 if(s.status>=200&&s.status<300) s.file->append(p,n);
             }else s.body.append(p,n);
             s.total+=n;
             return n;
         }catch(...){return 0;}
     }
-    void prepare(const string& upload,Args parts=nullptr){
+    void prepare(const string& upload,Args parts=nullptr,const Fields* conditions=nullptr){
         curl_easy_reset(easy); // Retains cookies and connection caches.
         mime.reset();
         headers.clear();
@@ -177,19 +260,35 @@ struct Session {
         set(CURLOPT_MAXREDIRS,5L);
         set(CURLOPT_TIMEOUT_MS,timeout);
         set(CURLOPT_CONNECTTIMEOUT_MS,connect);
+        set(CURLOPT_LOW_SPEED_LIMIT,minSpeed);
+        set(CURLOPT_LOW_SPEED_TIME,speedWindow);
         set(CURLOPT_COOKIEFILE,"");
-        set(CURLOPT_ACCEPT_ENCODING,"");
+        set(CURLOPT_ACCEPT_ENCODING,range.count?"identity":"");
+        if(range.count){
+            // バイト位置は圧縮前後で異なるため、自動展開しない。
+            set(CURLOPT_HTTP_CONTENT_DECODING,0L);
+            string spec="Range: bytes="+to_string(range.start)+"-";
+            if(range.resume()) headers.add("If-Range: "+range.etag);
+            else spec+=to_string(range.start+range.count-1);
+            headers.add(spec);
+        }
         set(CURLOPT_USERAGENT,"hajimu_http/0.1");
         set(CURLOPT_WRITEFUNCTION,onData);
         set(CURLOPT_WRITEDATA,this);
         set(CURLOPT_HEADERFUNCTION,onHeader);
         set(CURLOPT_HEADERDATA,this);
+        bool hasType=auth=="key"&&lower(key)=="content-type";
         for(auto& h:defaults){
             auto k=lower(h.first);
+            if(k=="content-type") hasType=true;
             check(!follow||k=="accept"||k=="accept-language"||k=="user-agent"||k=="content-type",
                   "独自ヘッダ使用時は転送追従不可");
             headers.add(h.first+(h.second.empty()?";":": "+h.second));
         }
+        if(!upload.empty()&&method=="POST"&&!hasType)
+            headers.add("Content-Type: application/octet-stream");
+        // 条件は今回の各試行だけに付け、セッション設定には残さない。
+        if(conditions) for(auto& h:*conditions) headers.add(h.first+": "+h.second);
         if(auth=="basic"||auth=="digest"){
             set(CURLOPT_HTTPAUTH,long(auth=="basic"?CURLAUTH_BASIC:CURLAUTH_DIGEST));
             set(CURLOPT_USERNAME,user.c_str());
@@ -225,12 +324,18 @@ struct Session {
             set(CURLOPT_MIMEPOST,mime.get());
         }else if(!upload.empty()){
             auto& src=inputs.emplace_back(upload);
-            set(CURLOPT_UPLOAD,1L);
+            // 生のファイルを配列に展開せず、POST と PUT で同じ読取処理を使う。
+            if(method=="POST"){
+                set(CURLOPT_POST,1L);
+                set(CURLOPT_POSTFIELDSIZE_LARGE,src.size);
+            }else{
+                set(CURLOPT_UPLOAD,1L);
+                set(CURLOPT_INFILESIZE_LARGE,src.size);
+            }
             set(CURLOPT_READFUNCTION,UploadFile::read);
             set(CURLOPT_READDATA,src.fp.get());
             set(CURLOPT_SEEKFUNCTION,UploadFile::seek);
             set(CURLOPT_SEEKDATA,src.fp.get());
-            set(CURLOPT_INFILESIZE_LARGE,src.size);
         }else if(method=="HEAD") set(CURLOPT_NOBODY,1L);
         else if(method!="GET"){
             if(!data.empty()||method=="POST"||method=="PATCH"||method=="PUT"){
@@ -254,17 +359,23 @@ struct Session {
         return c==CURLE_OPERATION_TIMEDOUT||c==CURLE_COULDNT_CONNECT||c==CURLE_COULDNT_RESOLVE_HOST||
                c==CURLE_SEND_ERROR||c==CURLE_RECV_ERROR||c==CURLE_PARTIAL_FILE||c==CURLE_GOT_NOTHING;
     }
-    Value run(string dest="",string upload="",Args parts=nullptr,bool replace=true){
+    Value run(string dest="",string upload="",Args parts=nullptr,bool replace=true,
+              const Fields* conditions=nullptr){
         attempts=0;
+        fileResponse=!dest.empty();
         for(;;){
             ++attempts;
-            prepare(upload,parts);
+            prepare(upload,parts,conditions);
             if(!dest.empty()) file=make_unique<Output>(dest);
             auto c=curl_easy_perform(easy);
             auto output=std::move(file);
             if(attempts>retries||(method!="GET"&&method!="HEAD")||!transient(c)){
                 finish(c);
-                if(output && status>=200 && status<300){
+                if(range.count) range.validate(status,received,total);
+                // キャッシュの更新は完全な200応答だけ。204や206でも旧版を保つ。
+                bool save=conditions?status==200:(status>=200&&status<300);
+                if(range.count) save=status==206||(range.resume()&&status==200);
+                if(output&&save){
                     ready=false;
                     output->finish(replace);
                     ready=true;
@@ -353,6 +464,13 @@ static Value redirects(int,Args a){
     idle(a).follow=a[1].boolean;
     return yes();
 }
+static Value lowSpeed(int,Args a){
+    auto& s=idle(a);
+    int speed=integer(a[1]),seconds=integer(a[2],0,3600);
+    check((speed==0)==(seconds==0),"低速判定は両方正または両方0です");
+    s.minSpeed=speed;s.speedWindow=seconds;
+    return yes();
+}
 static Value maxSize(int,Args a){idle(a).limit=integer(a[1],1);return yes();}
 static Value cookies(int,Args a){
     List list;
@@ -375,21 +493,51 @@ static string encode(const string& x){
     return p.get();
 }
 static Value escapeUrl(int,Args a){return textValue(encode(str(a[0])));}
-static Value form(int,Args a){
+static string formData(const Value& pairs,size_t limit=string::npos){
     string r;
-    for(int i=0;i<len(a[0]);++i){
-        auto& row=at(a[0],i);
+    for(int i=0;i<len(pairs);++i){
+        auto& row=at(pairs,i);
         check(len(row)==2,"名前と値が必要です");
+        auto name=str(at(row,0)),value=scalar(at(row,1));
+        check(name.size()<=limit&&value.size()<=limit,"URL長上限");
         if(i) r+="&";
-        r+=encode(str(at(row,0)))+"="+encode(scalar(at(row,1)));
+        r+=encode(name)+"="+encode(value);
+        check(r.size()<=limit,"URL長上限");
     }
-    return textValue(r);
+    return r;
+}
+static Value form(int,Args a){return textValue(formData(a[0]));}
+static string httpUrl(const Value& value){
+    auto u=clean(value),l=lower(u);
+    check(l.rfind("http://",0)==0||l.rfind("https://",0)==0,"HTTP(S) URLが必要です");
+    return u;
+}
+static Value addQuery(int,Args a){
+    constexpr size_t limit=1024*1024;
+    auto url=httpUrl(a[0]);
+    auto authority=url.find(':')+3;
+    check(url.size()<=limit&&authority<url.size()&&url.find_first_of("/?#",authority)!=authority&&
+          url.find_first_of(" \t\\")==string::npos,"URLが不正です");
+    unique_ptr<CURLU,decltype(&curl_url_cleanup)> parsed(curl_url(),curl_url_cleanup);
+    check(parsed&&curl_url_set(parsed.get(),CURLUPART_URL,url.c_str(),CURLU_DISALLOW_USER)==CURLUE_OK,
+          "URLが不正です");
+    // 既存の符号化とフラグメントを変えず、# の手前にだけ追加する。
+    auto suffix=formData(a[1],limit-url.size());
+    if(!suffix.empty()){
+        auto end=min(url.size(),url.find('#')),query=url.find('?');
+        if(query>=end) suffix.insert(0,"?");
+        else if(url[end-1]!='&'&&query!=end-1) suffix.insert(0,"&");
+        check(suffix.size()<=limit-url.size(),"URL長上限");
+        url.insert(end,suffix);
+    }
+    return textValue(url);
 }
 
 // Invalidate the previous response even if argument conversion fails.
 template<Value(*fn)(int,Args)> static Value fresh(int n,Args a){
     auto& s=idle(a);
-    s.stream=s.ready=false;
+    s.stream=s.ready=s.fileResponse=false;
+    s.range={};
     s.attempts=0;
     s.received.clear();
     s.body.clear();
@@ -403,8 +551,7 @@ template<Value(*fn)(int,Args)> static Value fresh(int n,Args a){
 }
 static Session& beginRequest(Args a,string method,const Value& url,string body=""){
     auto& s=session(a);
-    auto u=clean(url),l=lower(u);
-    check(l.rfind("http://",0)==0||l.rfind("https://",0)==0,"HTTP(S) URLが必要です");
+    auto u=httpUrl(url);
     for(char& c:method) if(c>='a'&&c<='z') c-='a'-'A';
     check((method!="GET"&&method!="HEAD")||body.empty(),"GET/HEAD本文は使用不可");
     s.method=method;s.url=u;s.data=std::move(body);
@@ -412,6 +559,66 @@ static Session& beginRequest(Args a,string method,const Value& url,string body="
 }
 static Value request(int,Args a){return beginRequest(a,token(a[1]),a[2],payload(a[3])).run();}
 static Value getUrl(int,Args a){return beginRequest(a,"GET",a[1]).run();}
+static bool conflicts(const string& name){
+    auto k=lower(name);
+    return k=="if-none-match"||k=="if-modified-since"||k=="if-match"||
+           k=="if-unmodified-since"||k=="if-range"||k=="range";
+}
+static void checkRequestHeaders(const Session& s,bool range){
+    check(!s.follow,range?"範囲要求では転送追従不可":"条件付き取得では転送追従不可");
+    auto valid=[range](const string& name){
+        return !conflicts(name)&&(!range||lower(name)!="accept-encoding");
+    };
+    for(auto& h:s.defaults) check(valid(h.first),"条件・範囲ヘッダと併用できません");
+    check(s.auth!="key"||valid(s.key),"条件・範囲ヘッダと併用できません");
+}
+static bool validTag(const string& etag,bool weak){
+    size_t i=weak&&etag.rfind("W/",0)==0?2:0;
+    return etag.size()>=i+2&&etag[i]=='"'&&etag.back()=='"'&&
+           etag.find_first_of("\" \t",i+1)==etag.size()-1;
+}
+template<bool save> static Value rangeGet(int,Args a){
+    auto& s=beginRequest(a,"GET",a[1]);
+    checkRequestHeaders(s,true);
+    string path=save?str(a[2]):"";
+    check(!save||!path.empty(),"保存先が必要です");
+    s.range.start=integer(a[save?3:2]);
+    s.range.count=integer(a[save?4:3],1,int(s.limit));
+    return s.run(path);
+}
+static Value resumeDownload(int,Args a){
+    auto& s=beginRequest(a,"GET",a[1]);
+    checkRequestHeaders(s,true);
+    auto path=str(a[2]),etag=clean(a[3]);
+    check(validTag(etag,false),"再開には強いETagが必要です");
+    auto name=fs::u8path(path);
+    error_code ec;
+    check(fs::is_regular_file(fs::symlink_status(name,ec)),"再開元は通常ファイルにしてください");
+    auto size=fs::file_size(name,ec);
+    check(!ec&&size>0&&size<s.limit,"再開元のサイズが範囲外です");
+    s.range={size_t(size),s.limit-size_t(size),etag,path};
+    return s.run(path);
+}
+template<bool save> static Value conditionalGet(int,Args a){
+    auto& s=beginRequest(a,"GET",a[1]);
+    string path=save?str(a[2]):"";
+    check(!save||!path.empty(),"保存先が必要です");
+    const auto& pair=a[save?3:2];
+    check(len(pair)==2,"[ETag,Last-Modified] が必要です");
+    auto etag=clean(at(pair,0)),date=clean(at(pair,1));
+    checkRequestHeaders(s,false);
+    Fields fields;
+    if(!etag.empty()){
+        // 単一の強いタグまたは弱いタグのみを許す。
+        check(validTag(etag,true),"ETagが不正です");
+        fields.emplace_back("If-None-Match",etag);
+    }
+    if(!date.empty()){
+        check(curl_getdate(date.c_str(),nullptr)!=-1,"Last-Modifiedが不正です");
+        fields.emplace_back("If-Modified-Since",date);
+    }
+    return s.run(path,"",nullptr,true,&fields);
+}
 static Value postUrl(int,Args a){return beginRequest(a,"POST",a[1],payload(a[2])).run();}
 static Value multipart(int,Args a){return beginRequest(a,"POST",a[1]).run("","",a+2);}
 template<bool replace> static Value transfer(int,Args a){
@@ -419,10 +626,10 @@ template<bool replace> static Value transfer(int,Args a){
     check(!path.empty(),"保存先が必要です");
     return beginRequest(a,"GET",a[1]).run(path,"",nullptr,replace);
 }
-static Value upload(int,Args a){
+template<bool post> static Value upload(int,Args a){
     auto path=str(a[2]);
     check(!path.empty(),"送信元が必要です");
-    return beginRequest(a,"PUT",a[1]).run("",path);
+    return beginRequest(a,post?"POST":"PUT",a[1]).run("",path);
 }
 static Value start(int,Args a){
     auto& s=beginRequest(a,"GET",a[1]);
@@ -445,9 +652,95 @@ static Session& response(Args a){
     return s;
 }
 static Value code(int,Args a){return hajimu_number(response(a).status);}
+static bool success(long status){return status>=200&&status<300;}
+static Value isSuccess(int,Args a){return hajimu_bool(success(response(a).status));}
+static string parseType(string value,bool pattern){
+    value=lower(trim(value));
+    auto slash=value.find('/');
+    check(slash!=string::npos&&isToken(value.substr(0,slash))&&isToken(value.substr(slash+1)),
+          "メディア型は type/subtype で指定してください");
+    if(value.find('*')!=string::npos){
+        auto sub=value.substr(slash+1);
+        bool suffix=sub.size()>2&&sub.rfind("*+",0)==0&&sub.find('*',1)==string::npos;
+        check(pattern&&value.find('*')==slash+1&&(sub=="*"||suffix),
+              "メディア型のワイルドカードが不正です");
+    }
+    return value;
+}
+static string responseType(const Session& s){
+    auto value=singleHeader(s.received,"content-type");
+    return value.empty()?"":parseType(value.substr(0,value.find(';')),false);
+}
+static Value mediaType(int,Args a){return textValue(responseType(response(a)));}
+static bool typeMatches(const string& type,const string& pattern){
+    auto star=pattern.find('*');
+    if(star==string::npos) return type==pattern;
+    size_t suffix=pattern.size()-star-1;
+    return type.size()>star+suffix&&type.compare(0,star,pattern,0,star)==0&&
+           type.compare(type.size()-suffix,suffix,pattern,star+1,suffix)==0;
+}
+static Value checkResponse(int,Args a){
+    auto& s=response(a);
+    int count=len(a[1]);
+    check(count<=500,"許可ステータスが多すぎます");
+    bool match=count==0&&success(s.status);
+    for(int i=0;i<count;++i) if(integer(at(a[1],i),100,599)==s.status) match=true;
+    auto expected=str(a[2]);
+    if(!expected.empty()) expected=parseType(expected,true);
+    check(match,"想定外のHTTPステータス: "+to_string(s.status));
+    if(!expected.empty()) check(typeMatches(responseType(s),expected),"応答のメディア型が一致しません");
+    return yes();
+}
+static Session& buffered(Args a){
+    auto& s=response(a);
+    check(s.ready&&!s.stream&&!s.fileResponse&&s.method!="HEAD"&&s.status!=204&&
+          s.status!=205&&s.status!=304,"保持された本文がありません");
+    return s;
+}
+static Value byteSlice(int,Args a){
+    auto& data=buffered(a).body;
+    size_t start=integer(a[1]),size=integer(a[2],0,1048576);
+    check(start<=data.size(),"開始位置が本文の範囲外です");
+    return arrayOf(data.substr(start,size));
+}
+static Value saveBody(int,Args a){
+    auto& s=buffered(a);
+    check(success(s.status),"成功応答だけを保存できます");
+    auto path=str(a[1]);
+    check(!path.empty()&&a[2].type==VALUE_BOOL,"保存先と上書きの真偽値が必要です");
+    // 通信済みの本文を再利用し、検証が終わるまで保存先を変更しない。
+    Output out(path);
+    out.append(s.body.data(),s.body.size());
+    return out.finish(a[2].boolean);
+}
 static Value effective(int,Args a){return textValue(response(a).effective);}
 static Value sizeOf(int,Args a){return hajimu_number(response(a).total);}
 static Value attempts(int,Args a){return hajimu_number(session(a).attempts);}
+static Value contentRange(int,Args a){
+    auto value=singleHeader(response(a).received,"content-range");
+    if(value.empty()) return hajimu_array();
+    ContentRange r(value);
+    auto out=hajimu_array();
+    hajimu_array_push(&out,r.unsatisfied?hajimu_null():hajimu_number(double(r.first)));
+    hajimu_array_push(&out,r.unsatisfied?hajimu_null():hajimu_number(double(r.last)));
+    hajimu_array_push(&out,hajimu_number(double(r.size)));
+    return out;
+}
+static Value transferInfo(int,Args a){
+    auto& s=session(a);
+    check(s.ready,"完了した応答がありません");
+    curl_off_t elapsed=0,first=0,down=0,up=0;
+    long redirects=0;
+    ok(curl_easy_getinfo(s.easy,CURLINFO_TOTAL_TIME_T,&elapsed));
+    ok(curl_easy_getinfo(s.easy,CURLINFO_STARTTRANSFER_TIME_T,&first));
+    ok(curl_easy_getinfo(s.easy,CURLINFO_SIZE_DOWNLOAD_T,&down));
+    ok(curl_easy_getinfo(s.easy,CURLINFO_SIZE_UPLOAD_T,&up));
+    ok(curl_easy_getinfo(s.easy,CURLINFO_REDIRECT_COUNT,&redirects));
+    auto out=hajimu_array();
+    for(double v:{elapsed/1000.0,first/1000.0,double(down),double(up),double(redirects)})
+        hajimu_array_push(&out,hajimu_number(v));
+    return out;
+}
 static Value body(int,Args a){
     auto& s=response(a);
     check(!s.stream,"ストリーム読取を使用してください");
@@ -459,6 +752,13 @@ static Value bytes(int,Args a){
     return arrayOf(s.body);
 }
 static Value header(int,Args a){return textValue(response(a).header(lower(token(a[1]))));}
+static Value validators(int,Args a){
+    auto& s=response(a);
+    auto out=hajimu_array();
+    hajimu_array_push(&out,textValue(s.header("etag")));
+    hajimu_array_push(&out,textValue(s.header("last-modified")));
+    return out;
+}
 static Value headerValues(int,Args a){
     auto& s=response(a);
     auto name=lower(token(a[1]));
@@ -482,13 +782,24 @@ PLUGIN("hajimu_http",
     API("セッション","session",create,0), API("閉じる","close",destroy,1),
     API("ヘッダ設定","set_header",setHeader,3), API("認証","auth",authenticate,4),
     API("再試行","retry",retry,3), API("タイムアウト","timeout",timeoutMs,3),
+    API("低速制限","low_speed",lowSpeed,3), API("転送情報","transfer_info",transferInfo,1),
+    API("範囲取得","get_range",fresh<rangeGet<false>>,4),
+    API("範囲ダウンロード","download_range",fresh<rangeGet<true>>,5),
+    API("再開ダウンロード","resume_download",fresh<resumeDownload>,4),
+    API("範囲情報","content_range",contentRange,1),
     API("転送追従","follow",redirects,2), API("受信上限","limit",maxSize,2),
     API("クッキー一覧","cookies",cookies,1), API("クッキー追加","add_cookie",addCookie,2),
     API("クッキー消去","clear_cookies",clearCookies,1),
     API("URL符号化","url_encode",escapeUrl,1), API("フォーム","form",form,1),
+    API("クエリ追加","add_query",addQuery,2), API("検証子","validators",validators,1),
+    API("条件付き取得","get_conditional",fresh<conditionalGet<false>>,3),
+    API("条件付きダウンロード","download_conditional",fresh<conditionalGet<true>>,4),
     API("要求","request",fresh<request>,4), API("取得","get",fresh<getUrl>,2), API("送信","post",fresh<postUrl>,3),
     API("複合送信","multipart",fresh<multipart>,3),
-    API("ダウンロード","download",fresh<transfer<true>>,3), API("アップロード","upload",fresh<upload>,3),
+    API("ダウンロード","download",fresh<transfer<true>>,3), API("アップロード","upload",fresh<upload<false>>,3),
+    API("ファイル送信","post_file",fresh<upload<true>>,3), API("本文保存","save_body",saveBody,3),
+    API("部分バイト列","byte_slice",byteSlice,3), API("成功","is_success",isSuccess,1),
+    API("メディア型","media_type",mediaType,1), API("応答確認","check_response",checkResponse,3),
     API("新規ダウンロード","download_new",fresh<transfer<false>>,3),
     API("ストリーム開始","stream_open",fresh<start>,2), API("ストリーム読取","stream_read",chunk,2),
     API("ストリーム中止","stream_cancel",cancel,1), API("状態","status",code,1),
