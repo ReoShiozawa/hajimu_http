@@ -171,6 +171,7 @@ struct Session {
     List headers;
     Fields defaults,received;
     string auth,user,secret,key,method,url,data,body,reason,effective;
+    string allowedReadUrl;  // 空でなければ作成時に指定した1 URLの GET/HEAD 専用。
     unique_ptr<Output> file;
     unique_ptr<curl_mime,decltype(&curl_mime_free)> mime{nullptr,curl_mime_free};
     vector<UploadFile> inputs;
@@ -418,13 +419,18 @@ struct Session {
 static Handles<unique_ptr<Session>> sessions;
 static Session& session(Args a){return *sessions.get(a[0]);}
 static Session& idle(Args a){auto& s=session(a);s.idle();return s;}
-static Value create(int,Args){
+static void initCurl(){
     static auto init=curl_global_init(CURL_GLOBAL_DEFAULT);
     ok(init);
+}
+static Value makeSession(string allowedReadUrl = {}){
+    initCurl();
     auto s=make_unique<Session>();
     check(s->easy&&s->multi,"初期化失敗");
+    s->allowedReadUrl = std::move(allowedReadUrl);
     return sessions.add(std::move(s));
 }
+static Value create(int,Args){return makeSession();}
 static Value destroy(int,Args a){return sessions.close(a[0]);}
 static Value yes(){return hajimu_bool(true);}
 static string headerKey(const Value& v){
@@ -461,7 +467,9 @@ static Value timeoutMs(int,Args a){
 }
 static Value redirects(int,Args a){
     check(a[1].type==VALUE_BOOL,"真偽値が必要です");
-    idle(a).follow=a[1].boolean;
+    auto& s=idle(a);
+    check(s.allowedReadUrl.empty() || !a[1].boolean,"読取限定セッションでは転送を追従できません");
+    s.follow=a[1].boolean;
     return yes();
 }
 static Value lowSpeed(int,Args a){
@@ -512,15 +520,26 @@ static string httpUrl(const Value& value){
     check(l.rfind("http://",0)==0||l.rfind("https://",0)==0,"HTTP(S) URLが必要です");
     return u;
 }
-static Value addQuery(int,Args a){
+static void validateHttpUrl(const string& url){
+    initCurl();
     constexpr size_t limit=1024*1024;
-    auto url=httpUrl(a[0]);
     auto authority=url.find(':')+3;
     check(url.size()<=limit&&authority<url.size()&&url.find_first_of("/?#",authority)!=authority&&
           url.find_first_of(" \t\\")==string::npos,"URLが不正です");
     unique_ptr<CURLU,decltype(&curl_url_cleanup)> parsed(curl_url(),curl_url_cleanup);
     check(parsed&&curl_url_set(parsed.get(),CURLUPART_URL,url.c_str(),CURLU_DISALLOW_USER)==CURLUE_OK,
           "URLが不正です");
+}
+static Value readSession(int,Args a) {
+    auto url=httpUrl(a[0]);
+    validateHttpUrl(url);
+    check(url.find('#') == string::npos,"許可URLにフラグメントは使えません");
+    return makeSession(std::move(url));
+}
+static Value addQuery(int,Args a){
+    constexpr size_t limit=1024*1024;
+    auto url=httpUrl(a[0]);
+    validateHttpUrl(url);
     // 既存の符号化とフラグメントを変えず、# の手前にだけ追加する。
     auto suffix=formData(a[1],limit-url.size());
     if(!suffix.empty()){
@@ -553,6 +572,11 @@ static Session& beginRequest(Args a,string method,const Value& url,string body="
     auto& s=session(a);
     auto u=httpUrl(url);
     for(char& c:method) if(c>='a'&&c<='z') c-='a'-'A';
+    if (!s.allowedReadUrl.empty()) {
+        // すべての転送入口がここを通る。ネットワーク・ファイル操作より先に拒否する。
+        check((method=="GET" || method=="HEAD") && u==s.allowedReadUrl && !s.follow,
+              "この読取限定セッションでは許可されていない要求です");
+    }
     check((method!="GET"&&method!="HEAD")||body.empty(),"GET/HEAD本文は使用不可");
     s.method=method;s.url=u;s.data=std::move(body);
     return s;
@@ -780,6 +804,7 @@ static Value headers(int,Args a){
 }
 PLUGIN("hajimu_http",
     API("セッション","session",create,0), API("閉じる","close",destroy,1),
+    API("読取限定セッション","read_only_session",readSession,1),
     API("ヘッダ設定","set_header",setHeader,3), API("認証","auth",authenticate,4),
     API("再試行","retry",retry,3), API("タイムアウト","timeout",timeoutMs,3),
     API("低速制限","low_speed",lowSpeed,3), API("転送情報","transfer_info",transferInfo,1),
