@@ -31,6 +31,8 @@ def run(code, expected, files=None):
         r = subprocess.run([binary.as_posix(), script.as_posix()], cwd=tmp, capture_output=True,
                            encoding="utf-8", timeout=30, env={**os.environ, "no_proxy": "*", "NO_PROXY": "*"})
         assert not list(Path(tmp).rglob(".hjp-*"))
+        if "blocked.bin" in code:
+            assert not (Path(tmp) / "blocked.bin").exists()
         for name, content in (files or {}).items():
             assert (Path(tmp) / name).read_bytes() == content, r
         if "試料 01.bin" in code:
@@ -54,6 +56,14 @@ stamp = "Wed, 21 Oct 2015 07:28:00 GMT"
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
+
+    def log_request(self, code="-", size="-"):
+        self.server.requests.append((self.command, self.path))
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def do_GET(self):
         path = self.path
@@ -235,11 +245,34 @@ class Handler(BaseHTTPRequestHandler):
 
 with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
     server.count = 0
+    server.requests = []
     server.rechecks = 0
     server.revision = etag
     server.range_attempts = 0
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{server.server_port}"
+    # 限定ハンドルから実際に届いた要求も数える。別URL・書込要求は0件のまま。
+    limited = f'変数 先 = "{url}/approved"\n変数 s = P["読取限定セッション"](先)\n'
+    run(limited + """
+表示(P["get"](s,先))
+表示(P["request"](s,"HEAD",先,""))
+表示(P["follow"](s,真))
+表示(P["get"](s,先+"?other"))
+表示(P["試行回数"](s))
+表示(P["状態"](s))
+表示(P["post"](s,先,"変更"))
+表示(P["stream_open"](s,先+"/"))
+表示(P["download_new"](s,先+"/","blocked.bin"))
+表示(P["get_range"](s,先+"/",0,2))
+表示(P["試行回数"](s))
+表示(P["read_only_session"](先+"#target"))
+表示(P["read_only_session"]("file:///unused"))
+""", ["200","200","null","null","0","null","null","null","null","null","0","null","null"])
+    assert server.requests == [("GET","/approved"),("HEAD","/approved")], server.requests
+    run(f'変数 先 = "{url}/redirect"\n変数 s = P["read_only_session"](先)\n表示(P["get"](s,先))', ["302"])
+    assert server.requests[-1] == ("GET","/redirect") and len(server.requests) == 3
+    snippet=(root/"README.md").read_text(encoding="utf-8").split("## 明示的な操作だけで更新情報を読む",1)[1].split("```",2)[1].strip()
+    run(snippet.replace("https://example.org/releases/latest.json", url+"/approved"), ["ok"])
     docs = (root / "README.md").read_text(encoding="utf-8").split("```jp\n")
     sample = docs[1].split("```")[0].split("\n", 1)[1].replace('H[', 'P[')
     loop = docs[2].split("```")[0].replace('H[', 'P[')
